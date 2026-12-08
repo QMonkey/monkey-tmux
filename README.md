@@ -8,7 +8,7 @@ A tmux configuration focused on functional completeness, performance, Vim-like k
 
 ## Features
 
-- **Session persistence**: auto-save/restore via `tmux-resurrect` + `tmux-continuum`
+- **Session persistence**: auto-save/restore via `tmux-resurrect` + `tmux-continuum` (every 5 min, `@continuum-save-interval`)
 - **Vim-style copy mode**: `v/V/C-v` for selection, `H/L` for line nav, `h/j/k/l` for movement
 - **Fuzz copy**: `tmux-fingers` provides vimium-style hint-based copy/paste
 - **Fuzzy completion**: `extrakto` grabs text from the current window's scrollback into an fzf popup (insert/copy/open/edit/filter)
@@ -20,7 +20,7 @@ A tmux configuration focused on functional completeness, performance, Vim-like k
 - **Status bar**: custom Sonokai andromeda theme with session, hostname, time, battery
 - **Automatic window naming**: tabs show `index.name`, where `name` is `process:directory` (basename), `process:~` in home, or `ssh` for remote sessions
 - **AI agent monitoring**: `tmux-scout` status widget + fzf picker for tracking AI coding agent sessions
-- **AI session persistence**: `tmux-assistant-resurrect` restores AI coding assistant sessions (Claude Code, OpenCode, etc.) across tmux restarts
+- **AI session persistence**: vendored `assistant-resurrect/` hooks restore Qwen Code, DSH TUI, OpenCode and OpenClaw sessions across tmux restarts
 - **Mouse support**: native tmux mouse (`set -g mouse on`)
 - **Modal indicator**: mode indicator (prefix/copy/sync/normal) in status bar
 - **TTY-safe**: no powerline glyphs, pure block separators, works in any terminal
@@ -29,9 +29,10 @@ A tmux configuration focused on functional completeness, performance, Vim-like k
 
 - tmux >= 3.5 (the config uses `destroy-unattached keep-last`, which distro-packaged 3.4 rejects — so the floor is 3.5, not the 3.4 that added the option upstream)
 - [fzf](https://github.com/junegunn/fzf) >= 0.51 (required for `tmux-fzf`, `tmux-scout`, `extrakto`, `tmux-fzf-url`)
-- [python3](https://www.python.org/) (required for `extrakto`)
+- [python3](https://www.python.org/) (required for `extrakto`; the OpenCode session and run lookup in `assistant-resurrect/`)
 - [Node.js](https://nodejs.org/) >= 16 (required for `tmux-scout`)
-- [jq](https://jqlang.github.io/jq/) (required for `tmux-assistant-resurrect`)
+- [jq](https://jqlang.github.io/jq/) (required for `assistant-resurrect/`)
+- [lsof](https://github.com/lsof-org/lsof) (required for `assistant-resurrect/`: per-process session binding — no `/proc` is read, so the hooks work the same on macOS)
 - xclip, xsel (X11) or [wl-clipboard](https://github.com/bugaevc/wl-clipboard) (Wayland) — a clipboard provider for `tmux-yank`; macOS uses the built-in `pbcopy`, WSL the Windows `clip.exe`
 - [ripgrep](https://github.com/BurntSushi/ripgrep) (optional — recommended for faster fzf search; never installed automatically)
 
@@ -187,6 +188,210 @@ Tabs are named automatically (`automatic-rename on` + custom
 Names refresh when the foreground process changes — after `cd`, the tab
 updates when you run the next command. `set-titles-string` uses the same
 format, so the terminal window title matches the tab.
+
+## Assistant session restore (`assistant-resurrect/`)
+
+tmux-resurrect restores layouts, not conversations: an assistant pane comes back
+as a plain shell. `assistant-resurrect/` is a vendored replacement for
+[timvw/tmux-assistant-resurrect](https://github.com/timvw/tmux-assistant-resurrect)
+covering the four CLIs used here. Upstream is ~4.5k lines because it supports ten
+assistants and installs `SessionStart`/`SessionEnd` hooks (or plugin files) into
+each one; every assistant here already records its own session id somewhere, so
+nothing is installed into any of them and no state is mirrored — the hooks only
+read.
+
+Two files, wired through the two hooks tmux-resurrect exposes:
+
+| Script       | Hook                               | Job                                                       |
+| ------------ | ---------------------------------- | --------------------------------------------------------- |
+| `save.sh`    | `@resurrect-hook-post-save-all`    | map each pane to its assistant session, write the sidecar |
+| `restore.sh` | `@resurrect-hook-post-restore-all` | type the recorded resume command into the matching pane   |
+
+Sidecar: `<resurrect-dir>/assistant-resurrect.json` (mode 0600), log:
+`assistant-resurrect.log` beside it — the log is how you find out why a pane came
+back empty, since both hooks run unattended. `.tmux.conf` resolves the paths from
+the `~/.tmux.conf` symlink target and sets both options _after_ TPM's init line, so
+a leftover `tmux-assistant-resurrect` checkout cannot win the options by loading
+later.
+
+Every file in this directory is **0644**: the hook values are `bash "$path"`, `save.sh`
+calls `python3 "$path"`, and `lib.sh` is sourced, so no caller needs the exec bit — and the
+`.tmux.conf` guard therefore tests `-r` on `save.sh`/`restore.sh` rather than `-x`, which
+would misreport an intact install that lost its mode bits (drvfs copy, zip unpack, strict
+umask) as "not installed".
+
+### What is restored, and how it is found
+
+| Assistant           | Detected by (in the pane's process tree)           | Session id source                                                                                                        | Replayed as                       |
+| ------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | --------------------------------- |
+| Qwen Code           | `@qwen-code/qwen-code/` in argv                    | `$QWEN_HOME/sessions/<pid>.json` (`kind: tui`)                                                                           | `qwen <flags> --resume <id>`      |
+| DSH TUI (`dsh-tui`) | `@deepseek-harness-tui/`, `profiles/dsh-tui/`      | the `~/.dsh/sessions/<cwd>/<uuid>/session.lock` this pane's process holds open (`lsof`); else `~/.dsh-tui/last-run.json` | `dsh-tui <flags> --resume [<id>]` |
+| OpenCode            | `opencode-ai/`, argv basename                      | the `run=<id>` in `opencode.log` that booted with this pid; else the newest `session`/`session_v2` row for its cwd       | `opencode <flags> --session <id>` |
+| OpenClaw            | `openclaw/openclaw.mjs`, **no** non-TUI subcommand | none needed — sessions live in the gateway                                                                               | the launch command itself         |
+
+Detection walks the pane's process tree and matches the **package path** rather
+than `pane_current_command`, because all four are Node programs and tmux reports
+the interpreter: a Qwen pane shows `node`. The tree walk is BFS from `pane_pid`,
+so a launcher that spawns rather than execs (`dsh-tui` → its app child) is still
+covered, and the state file is looked up against _every_ pid in the pane because
+the process that writes it is not always the one whose argv matched. Matching the
+program token instead of any token is what keeps `rg qwen` from being read as a
+session.
+
+OpenClaw is matched by **excluding** non-interactive subcommands rather than
+requiring `tui`, because `openclaw` with no arguments _is_ the TUI — that is how it
+is normally started (verified: with a non-tty stdin it answers "OpenClaw TUI needs
+an interactive TTY"). The same package directory also holds the long-lived gateway
+and RPC commands, and some of those are destructive to replay (`reset`,
+`uninstall`, `cron add`), so the first positional token is checked against the
+interactive set (`tui`, `terminal`, `chat`, `resume`, `setup`, `onboard`,
+`configure`) with value-taking global flags (`--profile`, `--container`,
+`--log-level`) skipped along with their argument. Because OpenClaw keeps sessions
+gateway-side, the conversation already outlives tmux — the pane only has to
+reconnect.
+
+DSH TUI is resolved **per process** rather than per workspace. Each instance keeps
+its own `~/.dsh/sessions/<cwd>/<uuid>/session.lock` open while it runs, so the hooks
+ask `lsof` for the paths the pane's processes hold open (`lsof -p <pids> -Fn`, one call
+per pane) and take the uuid out of that path — exact even when two instances share one
+directory (measured: two panes in `~/Documents` held `60fa01b3…` and `29b5649f…`), and it
+follows a session switch inside the TUI because the lock moves with it. `ps` cannot answer
+this at all (it has no descriptor output), which is why `lsof` is a dependency; nothing
+reads `/proc`, so the same code path runs on macOS. Cost measured: 44 ms, and a whole
+ten-pane save with two lsof and two python invocations finishes in 0.37 s.
+`~/.dsh-tui/last-run.json` is only the fallback: it is a single global record stamped at
+_launch_, so its `sessionId` is empty until a session exists — in that case the replay is a
+bare `dsh-tui --resume` (`mode: bare` in the sidecar), meaning "the most recent session
+here", and no value is ever borrowed from a neighbouring field.
+
+OpenCode keeps no pid anywhere — not in its SQLite schema, not in a per-session file
+(`/tmp/opencode` stays empty, `snapshot/` is content-addressed) — but its own log does the
+job: each process writes under a per-process `run=<8hex>` field, starting with
+`message="creating instance" directory=<cwd>` and continuing with `session.id=ses_…` on
+every step it takes. So `opencode_session.py runs` pairs a pane with the run whose
+`creating instance` timestamp sits closest to that pid's `ps -o lstart=` plus the measured
+bootstrap lag (2.7 s, twice), restricted to runs in the same directory, and takes that
+run's **last** session id — which is why a switch made inside the TUI is picked up too.
+Measured on two instances in one directory: `run=889a90ae` → `ses_dc4dc4db…` and
+`run=15806a9b` → `ses_dc4dc3da…`, where the old cwd query handed the same id to both.
+Fallbacks: an instance that has not processed a message yet logs no `session.id`, and a
+renamed log field breaks the match; either way it degrades to the newest row for that
+directory, and the restore-side dedup keeps that from putting two panes on one session.
+
+### Argument policy
+
+`ps` hands over argv with its quoting already stripped, so the arity of an
+unrecognised flag is a guess, and guessing wrong is not cosmetic: a dropped
+flag's value can be re-read as a positional prompt and **re-submitted to the
+model** on restore. So each tool keeps an explicit whitelist of flags plus the
+subset of those that take a value (read off each `--help`), and everything else —
+including the old `--resume`, `-p/--prompt`, `--message`, and `--token`/
+`--password`/`--proxy` — is dropped along with a following value token. Positional
+tokens are dropped for Qwen/OpenCode (they are prompt text) and kept for
+DSH TUI/OpenClaw (they are a workspace target and a subcommand).
+
+Configuration you actually want back — `--model`, `--approval-mode`, `-y`,
+`--backend`, `--session <key>` — survives.
+
+### Guards
+
+- text is typed only into a pane whose foreground process is a shell, so a pane
+  restored with `nvim`/`ssh` (see `@resurrect-processes`) is never interrupted;
+- a pane that already runs the same tool is left alone — that is why a second
+  manual restore is harmless;
+- the **same conversation is never resumed twice**: once a pane has claimed a
+  `(tool, session_id)` (or a bare `--resume` command), a later entry asking for the
+  same one is skipped and stays a plain shell. Two panes on one session would both
+  write to it, and the second is never what was wanted — this covers the case where a
+  selector-less lookup hands the same newest row to every pane in a directory. Entries
+  with no selector at all (`mode: none`, i.e. OpenClaw) are exempt, since several panes
+  attaching one gateway session is that tool's intended behaviour;
+- any entry whose command or cwd contains a control character (tab included) is
+  skipped: `send-keys` delivers those bytes as keystrokes, where no quoting stops
+  a CR or `^C` from reaching the line editor;
+- if the recorded pane is gone, the entry falls back to the _single_ shell pane in
+  the same directory, and refuses when two panes qualify;
+- state roots (`QWEN_HOME`, `XDG_DATA_HOME`) are read from the pane process environment
+  (`ps -p … -o environ=`, then BSD `ps eww`), not the hook's own, because a tmux hook
+  inherits the server environment and an override exported from a profile would be
+  invisible there;
+- multi-field records are parsed **one value per line** (`tr '\t' '\n'` +
+  `mapfile`, or jq's comma-separated field list), never with `read` on tab output:
+  tab counts as IFS whitespace, so bash collapses a run of tabs into one delimiter
+  and an empty field shifts every later field left. That is how a dsh-tui record
+  whose `sessionId` was still empty produced `dsh-tui --resume dsh` — the backend id
+  landed in the session slot. `mapfile` keeps empty lines, so positions hold.
+
+### Options
+
+| Option             | Default | Meaning                                              |
+| ------------------ | ------- | ---------------------------------------------------- |
+| `@ar-launch-delay` | `1.5`   | seconds before the first `send-keys` (rc files load) |
+| `@ar-stagger`      | `0.5`   | seconds between consecutive panes                    |
+
+Both delays accept numbers only; anything else falls back to the default, since
+`sleep abc` inside resurrect's restore path would print an error into the spinner.
+
+### Limits worth knowing
+
+- **No running state**: the conversation comes back, an in-flight tool call does
+  not. That is a property of restarting a process, not of these hooks.
+- **DSH TUI resolves per process** through the lock file it holds, so two instances in
+  one directory each get their own session. If a build ever stops holding
+  `session.lock` open, that pane falls back to the single global `last-run.json`
+  record, and a pane whose record was overwritten by a later launch stays a plain
+  shell rather than guessing; when the record exists but its `sessionId` is still
+  empty, the replay is a bare `--resume` (the workspace's most recent session, which is
+  what dsh-tui's own `--resume`/`-c` means).
+- **OpenCode binds per process through its log**, so two sessions in one directory come
+  back as two sessions. Two conditions can defeat that: an instance that has not
+  processed a message yet writes no `session.id`, and the `run=` / `creating instance` /
+  `session.id=` field names are internal to OpenCode. Either case falls back to "newest row
+  for that directory", and the restore-side dedup stops that from putting two panes on one
+  conversation. An explicit `--session` in argv always wins.
+- **`lsof` and `jq` are load-bearing.** Without lsof the dsh-tui lock scan is silent and
+  only the `last-run.json` record resolves; the pairing itself is not platform-specific —
+  nothing in these hooks reads `/proc`, so Linux, WSL and macOS take the same path.
+- **`timeout` / `gtimeout` are optional on purpose.** The OpenCode database read is bounded
+  by whichever of them exists (`timeout` → Homebrew's `gtimeout` → none, following the same
+  ladder as `scripts/lib/retry.sh`); with neither, that one call simply runs unbounded, so
+  the hooks need no extra dependency and nothing in `checkhealth.sh` demands it either — the
+  spec model probes a single binary name and cannot express an "either/or".
+- **OpenClaw panes share one gateway context** by design: with no `--session` in argv
+  every pane reconnects to the default key, and there is no per-process record to bind
+  (sessions list without a pid, and the gateway log records a `conn=` id with no session
+  key). Switches made inside the TUI are therefore not tracked — the history itself is
+  safe in the gateway.
+- Claude Code, Codex, Cursor, Copilot, Pi, Grok and Kiro are **not** supported here
+  (upstream covers them, at the cost of installing hooks into each).
+
+### Checking it
+
+There is no test suite: run `prefix + Ctrl-s` (or wait for a continuum save) and read
+`<resurrect-dir>/assistant-resurrect.log` — it lists every assistant pane found, the
+session id resolved, the source of that id (`pid=`, `argv`, `cwd`, `bare`, `gateway`) and
+the exact command that will be typed, then `restore.sh` appends what it did under a
+`--- restore ---` marker. A pane that came back as a plain shell is explained there.
+
+When exercising this by hand, never run a bare `tmux kill-server` (or any other
+destructive tmux command) while the work targets a private server: the assistant
+session itself lives on the default socket, so the command destroys the very session
+it was written for. Scope every such call with `-L <socket>`.
+
+### Removing the old plugin
+
+Dropping the `@plugin` line stops TPM from loading it, but TPM does not delete an
+already-cloned checkout, and the old plugin also left hooks in the assistants it
+installed into. To clean up:
+
+```bash
+rm -rf ~/.tmux/plugins/tmux-assistant-resurrect      # or: prefix + alt + u in TPM
+# plus, if you ever used it: the SessionStart/SessionEnd entries it wrote into
+# ~/.claude/settings.json, ~/.cursor/hooks.json and ~/.config/opencode/plugins/
+```
+
+Leaving the directory in place is harmless for the hooks: `.tmux.conf` sets
+`@resurrect-hook-post-*` after TPM's init line, so the vendored scripts win.
 
 ## `scripts/` (shared framework)
 
