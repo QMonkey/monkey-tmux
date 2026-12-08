@@ -8,3 +8,7 @@
 # output, including endpoint hosts and proxy host lists when a check fails,
 # so it is never a file to commit.
 *.log
+
+# assistant-resurrect/opencode_session.py runs as a script, which writes no
+# bytecode, but an explicit compile or an import still leaves this behind.
+__pycache__/
