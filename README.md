@@ -19,7 +19,8 @@ A tmux configuration focused on functional completeness, performance, Vim-like k
 - **Logging**: `tmux-logging` for saving pane output
 - **Status bar**: custom Sonokai andromeda theme with session, hostname, time, battery
 - **Automatic window naming**: tabs show `index.name`, where `name` is `process:directory` (basename), `process:~` in home, or `ssh` for remote sessions
-- **AI agent monitoring**: `tmux-scout` status widget + fzf picker for tracking AI coding agent sessions
+- **AI agent monitoring**: `tmux-scout` status widget + fzf picker, extended by vendored
+  `assistant-scout/` for Qwen Code, DSH TUI and OpenClaw (OpenCode uses the plugin's own hooks)
 - **AI session persistence**: vendored `assistant-resurrect/` hooks restore Qwen Code, DSH TUI, OpenCode and OpenClaw sessions across tmux restarts
 - **Mouse support**: native tmux mouse (`set -g mouse on`)
 - **Modal indicator**: mode indicator (prefix/copy/sync/normal) in status bar
@@ -152,6 +153,166 @@ eval "$(tmux show-env -g SCOUT_DIR)" && "$SCOUT_DIR/scripts/setup.sh" uninstall 
 Re-run `install` only when the plugin directory has moved (e.g. TPM re-cloned
 it to a new path) or when you add a new agent CLI — in that case the
 automatic check on the next start (or `prefix + R`) picks it up by itself.
+
+### Assistant → tmux-scout bridge (`assistant-scout/`)
+
+tmux-scout registers eleven agents — claude, codex, opencode, gemini, copilot-cli, cursor, kimi,
+hermes, coco, traex, agy — and **none of the three used here**: Qwen Code, DSH TUI, OpenClaw. Its
+checkout is still **not modified**: it stays at upstream `a5a438c` with a clean worktree, so
+`prefix + U` and a re-clone are both safe. `assistant-scout/` extends it through the contract
+`docs/session-contract.md` defines for external producers, one route per tool — hooks for qwen,
+file polling for dsh-tui, footer parsing for openclaw:
+
+- `qwen-hook.js` is what qwen's hooks run. It reads qwen's Claude-shaped payload on stdin
+  (`hook_event_name`, `session_id`, `tool_name`, `tool_input`, `permission_mode`) and calls
+  the plugin's own exported helpers (`updateSessionDirect`, `defaultPaths`,
+  `createHookContext` from `scripts/lib/hook-adapter.js`, `AGENT_EVENTS` from
+  `scripts/lib/agent-events.js`) to write `~/.tmux-scout/sessions/<id>.json` with
+  `agentType: "qwen"`.
+- **Waits must be resolved explicitly.** scout's reducer leaves a wait state _only_ on its
+  matching resolver (`session-state.js:285`) and maps a resolver to `running`, so
+  `turn_complete` arriving during a wait is discarded. The hook therefore sends
+  `permission_resolved` / `question_answered` before `UserPromptSubmit`, `PostToolUse`,
+  `PostToolUseFailure`, `Stop`, `StopFailure` and `SessionEnd` whenever the stored row has an
+  open `pendingInteraction` — the same sites upstream `hooks/claude.js` uses. Without it a pane
+  that ever hit an approval stays "busy" for the rest of the session (measured).
+- **`Notification` is deliberately not forwarded.** The contract maps it to `running`
+  (`session-contract.js:287`) and qwen's usual notification is the idle ping that arrives _after_
+  `Stop`, which rewrote a finished turn back to busy with nothing left to clear it. Approvals and
+  questions already arrive as `PermissionRequest` and as `ask_user_question`'s `PreToolUse`.
+- No registry entry is needed: `agentConfig()` synthesizes a config for any unknown id
+  (label = the id, color `37`), so the picker and the `W|B|D` widget render qwen as-is.
+  The one field the views require is `tmuxPane` (`picker/render.js`: a session without it is
+  filtered out), which is why the hook exits when neither `$TMUX_PANE` nor the payload gives one.
+- `install.sh [install|status|uninstall]` manages the 12 subscribed events in
+  `$QWEN_HOME/settings.json`. It is byte-stable when already wired (this file lives in a
+  versioned dotfiles repo, so a rewrite-for-nothing is phantom drift), keeps unrelated keys
+  and any third-party hook on the same event, and writes _through_ the symlink rather than
+  over it (`rename(2)` would replace the link and detach the file from git).
+- `.tmux.conf` re-checks it on every parse, the same way it checks scout's own managers.
+
+Why not the two obvious alternatives: `scripts/hooks/generic.js` dispatches per known agent id
+and is ACK-only otherwise (measured: rc 0, nothing written), and `scripts/hooks/claude.js`
+hardcodes `agentType: 'claude'` — patching either was rejected in favour of this bridge.
+
+Two limits worth knowing: qwen loads hook config **at session start**, so installing this only
+affects sessions started afterwards; and qwen also executes the Claude-shaped hooks that scout
+installed into `~/.claude/settings.json`, so a qwen pane can show up a second time labelled
+`claude` (`stateSource: "claude-hooks"`).
+
+DSH TUI — **polled**, no hook and no plugin (`assistant-scout/poll.js`). It has no hook
+mechanism, so the bridge reads what dsh already writes:
+
+- **which session** — the app's deepest child holds `~/.dsh/sessions/<cwd>/<uuid>/session.lock`
+  open; `lsof -p <all pane pids> -Fn` returns it (44 ms), and the directory name is the uuid.
+  The whole tree is scanned, not only the process whose argv matched, because the descriptor can
+  be held by an ancestor or inherited by a child.
+- **which phase** — the transcript beside it is a real event log:
+  `turn/start` without a matching `turn/end` means running, `turn/end
+{reason:{kind:"completed"}}` means done. `session.v4.jsonl.zstd` is decompressed only when its
+  mtime/size moved, and the conclusion is cached in `~/.tmux-scout/assistant-scout.poll.json`.
+  Note that `session.lock`'s mtime is _not_ a heartbeat (two live instances shared one timestamp,
+  78 min stale), so mtime alone is used only as a fallback when `zstd` is unavailable.
+- **visible in the picker** — `session-contract.js:393` hides a hook-shaped snapshot until a real
+  user prompt exists, so the record carries `lastUserPrompt` from a `user/message` with
+  `data.source.kind == "user"` (not the `runtime-context` ones, which are injected) and
+  `sessionTitle` from dsh's own `session/title` record. Measured: `validate: true`,
+  `isVisibleInPicker: pane`, `stateConfidence 0.6`.
+- **honesty markers** — `stateSource: "assistant-scout-poll"` and `stateEvidence:
+"transcript: turn/open (34 records)"`. It never emits a WAIT phase: an approval prompt leaves no
+  trace in dsh's files, so claiming one would be invention.
+
+Lifecycle matches tmux-scout's watcher: started by `.tmux.conf` via `run-shell -b`, single
+instance through `~/.tmux-scout/assistant-scout.pid` with a signal-0 liveness test, options
+re-read every tick, exits when the tmux server is gone, and **the same switch stops both** —
+`set -g @scout-watchdog off` ends the poll loop too (verified). `@assistant-scout-poll-interval`
+(default 5 s) tunes only the poller. It stands down automatically if scout ever registers
+`dsh-tui` or the pane model covers it. Commands:
+`node assistant-scout/poll.js [--once|start|ensure|status|stop|--doctor]`.
+
+Survival has two layers, and the second is proven: tmux-scout's own revive
+(`watcher-revive.js`) only respawns `watcher.js` — its `spawn(process.execPath,
+[watcherScript, 'start'])` is hardcoded and its `watcher-revive.<slot>.claim` namespace is
+private — so the poll loop keeps its own watchdog-free cover:
+
+- **A** — `.tmux.conf` starts `node poll.js start` on every server start / reload;
+  `assistant-scout.pid` plus a signal-0 check keeps it single-instance.
+- **B** — `status-right` runs `#(node #{SCOUT_BRIDGE_DIR}/poll.js ensure >/dev/null 2>&1)`:
+  verified silent (0 bytes on stdout and stderr, so it cannot leak text into the bar),
+  ~39 ms per refresh with a 60-second claim throttle (`assistant-scout.ensure`) so a live
+  loop costs one pid read. Measured: killing the loop and touching nothing brought it back
+  within ~12 s purely through the status line.
+
+One limitation to know, measured rather than assumed: **tmux evaluates `#()` only while a
+client is attached** (8 s with no client produced zero runs on a throwaway `-L` server), so B
+covers "fresh while you are looking" and the moment you re-attach — not background liveness.
+That is why the resident loop (A) is still the primary mechanism, and the same caveat applies
+to tmux-continuum's auto-save, which is also status-driven.
+
+OpenClaw — **screen-parsed footer** (`assistant-scout/poll.js`, same file as the DSH poll).
+A bare `openclaw tui` gives the gateway nothing to bind a pane to — `openclaw tui` has no
+pane-identity flag, so every bare launch shares the session key `agent:main:main` and the gateway
+only tells clients apart by an internal `conn=` — but the TUI itself prints the state per pane:
+
+```text
+ gateway connected | idle
+ agent main | session main | zhipu/glm-5.3-flash | deliver:off | tokens 22k/1.0m (2%)
+```
+
+The poll captures that pane, reads connection state, phase word, session key and model, and writes
+a scout snapshot per pane (`openclaw:pane:%6`). An explicit `--session <key>` instead yields the
+stable id `openclaw:<key>`, so the two identity schemes never fight over one file.
+
+Two facts about that footer drove the parser. The first is that it **wraps**: `capture-pane` on a
+live pane returns `connected | idle` on its own line with `gateway` left on the preceding one, so
+the status is recognised by _line shape_ — the last bar-separated segment of a line in the
+footer block, short and word-like. That rejects the identity line (its last segment,
+`tokens 23k/1.0m (2%)`, carries a slash and parentheses) and the agent's prose, and only the last
+four lines are considered at all.
+
+The word table is annotated by provenance because only two values are provable in the bundle
+(`idle`, `starting up` — `dist/tui-*.mjs` `setActivityStatus`): `thinking`, `working`,
+`device approval`, `needs input`, `cancelled` are **candidates**, and anything unmatched invents no
+phase. Two things make a miss survivable rather than fatal:
+
+- **the token counter is a live progress signal.** `tokens 22k/1.0m` only advances while the model
+  streams and prose cannot fake it, so an unmatched footer word plus a rising count writes
+  `running` with that evidence named in the event details.
+- **the gate reconciles against the row, not against a cache.** `updateSessionDirect` creates a
+  missing row as `running` (`hook-adapter.js:188`) and `pane_state` never changes a phase
+  (`session-state.js:293`), so an emit-only-on-change loop keyed on the poller's own belief froze
+  two live rows on `running` while their footers read `idle` — 20 consecutive neutral ticks. The
+  poller now reads the stored phase and emits a phase event whenever the reading disagrees, which
+  self-heals within one tick (measured: `discovered` → `turn_complete (idle -> completed)` →
+  neutral) and moved both stuck rows to `completed` on the next pass. A stored wait the footer no
+  longer reports is resolved first, for the same reason.
+
+The default interval is 5 s, not 10 s: a tick costs ~40 ms and the widget already redraws on
+`status-interval` (5 s), so it only shortens how long a change takes to appear.
+
+Calibrate the table further by watching a real turn and promoting or deleting rows deliberately.
+
+Two deliberate choices: the record omits `lastHookEventName` (scout hides a snapshot carrying it
+until a real user prompt is known, and plain `capture-pane` cannot tell an echoed user line from
+assistant text), and `openclaw-gateway` / `dist/*.worker.js` are excluded by signature, since
+tmux-scout's own scorer has no deny list and would match the id inside those basenames.
+
+Live result on this host: `openclaw:pane:%6` and `:pane:%9` validate and render as `pane` in the
+picker.
+
+#### Why scout's install branch is scoped to `--opencode`
+
+The auto-install line used to run a bare `setup.sh install`, and because
+`status --quiet` exits 1 whenever _any_ registered manager is incomplete (here:
+`Codex: not installed`, `Antigravity CLI: 0/5`), that branch fired on every reload and
+re-installed hooks for agents that are not even installed — including Claude Code.
+Qwen Code also executes the hooks it finds in `~/.claude/settings.json` (proven
+2026-12-09: scout's claude hooks were writing this qwen session's scout record as
+`stateSource: "claude-hooks"` from the qwen process, while our bridge wrote the same
+session file as `qwen`), so the picker showed a **`claude` row for a qwen pane**. Fixed by
+`setup.sh uninstall --claude` (the two user hooks in that file were preserved) and by
+scoping the branch to the one agent scout supports here. Note that a running qwen caches
+its hook config from process start, so the stale row only clears when that session restarts.
 
 ### tmux-scout status bar
 
