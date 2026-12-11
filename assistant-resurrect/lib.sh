@@ -25,7 +25,7 @@ AR_TOOLS="qwen dsh-tui opencode openclaw"
 #   dsh-tui   no override: it always writes ~/.dsh-tui
 #   openclaw  nothing to read: sessions live gateway-side
 
-# ---------------------------------------------------------------- logging --
+# ---------------------------------- logging -----------------------------------
 
 # Newest-run-only log: the hooks fire unattended (continuum saves every 5 min),
 # so "why did this pane come back as a plain shell" must be answerable later.
@@ -46,7 +46,7 @@ ar_log() {
 	printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >>"$AR_LOG_FILE" 2>/dev/null || true
 }
 
-# ----------------------------------------------------------- resurrect dir --
+# ------------------------------- resurrect dir --------------------------------
 
 # Mirror tmux-resurrect's own resolution (@resurrect-dir, then ~/.tmux/resurrect,
 # then the XDG location) so the sidecar sits next to the save files on either
@@ -65,7 +65,7 @@ ar_resurrect_dir() {
 	printf '%s\n' "$dir" | sed "s,\$HOME,$HOME,g; s,\$HOSTNAME,$host,g; s,~,$HOME,g"
 }
 
-# ------------------------------------------------------------------ timing --
+# ----------------------------------- timing -----------------------------------
 
 # Bounded subprocess call. Both hooks run inline (save inside continuum's save,
 # restore inside resurrect's spinner), so one wedged helper — a locked sqlite,
@@ -109,7 +109,7 @@ ar_opt() {
 	printf '%s\n' "${v:-$2}"
 }
 
-# ------------------------------------------------------- process snapshot ---
+# ------------------------------ process snapshot ------------------------------
 
 # One snapshot for the whole hook; a `ps` per pane would dominate the cost.
 # Separate -o flags on purpose: procps-ng 3.3.x reads `-o pid=,ppid=,args=` as
@@ -238,7 +238,7 @@ ar_pane_env() {
 	[ "${#procs[@]}" -gt 0 ] && ar_proc_env "${procs[0]}" "$name"
 }
 
-# ---------------------------------------------------------------- pane io ---
+# ---------------------------------- pane io -----------------------------------
 
 # Pane -> session uuid for a live dsh-tui, read from the file descriptors it holds.
 #
@@ -320,7 +320,7 @@ ar_is_shell() {
 	[ -n "$dshell" ] && [ "$cmd" = "$dshell" ]
 }
 
-# ------------------------------------------------------------- argv model ---
+# --------------------------------- argv model ---------------------------------
 
 # `ps` output arrives with quoting already flattened, so an argv is a
 # whitespace-separated token list. The helpers below accept that: a path
@@ -439,7 +439,7 @@ ar_first_positional() {
 	return 0
 }
 
-# ------------------------------------------------------------- arg replay ---
+# --------------------------------- arg replay ---------------------------------
 
 # Which arguments of a launch command may be replayed.
 #
@@ -541,7 +541,7 @@ ar_filter_args() {
 	[ "${#kept[@]}" -gt 0 ] && printf '%s\n' "${kept[*]}"
 }
 
-# ------------------------------------------------------------------ safety --
+# ----------------------------------- safety -----------------------------------
 
 # Refuse to type anything containing a control character: send-keys delivers
 # those bytes as keystrokes, where no quoting stops a CR or ^C from acting on the
@@ -559,7 +559,7 @@ ar_has_control() {
 	return 1
 }
 
-# --------------------------------------------------------------- detection --
+# --------------------------------- detection ----------------------------------
 
 # Inspect one pane: sets AR_TOOL / AR_PROGRAM / AR_RAW_ARGS / AR_PID to its
 # shallowest assistant process and AR_PIDS to every pid in the pane (including
