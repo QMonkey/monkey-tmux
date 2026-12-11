@@ -67,7 +67,7 @@ ar_bin_name() {
 	printf '%s\n' "$tool"
 }
 
-# --- per-tool session resolvers -------------------------------------------
+# ------------------------- per-tool session resolvers -------------------------
 # Each sets AR_SID / AR_NOTE / AR_MODE and returns 1 when nothing could be
 # resolved. AR_MODE says how the selector is written:
 #
@@ -217,7 +217,7 @@ resolve_openclaw() {
 	AR_MODE=none
 }
 
-# --- main ------------------------------------------------------------------
+# ------------------------------------ main ------------------------------------
 
 main() {
 	command -v jq >/dev/null 2>&1 || {
