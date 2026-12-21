@@ -169,6 +169,27 @@ file polling for dsh-tui, footer parsing for openclaw:
   `createHookContext` from `scripts/lib/hook-adapter.js`, `AGENT_EVENTS` from
   `scripts/lib/agent-events.js`) to write `~/.tmux-scout/sessions/<id>.json` with
   `agentType: "qwen"`.
+- **A session start sends `session_start` then `discovered`.** `session_start` alone maps to
+  `running` (`session-contract.js:275`; upstream `hooks/claude.js` likewise sends
+  `status: 'working'`) — a claim that a turn is in flight. Harmless for a CLI the user prompts a
+  second later, wrong for a session this repo's restore hook resumes: it then sits at its prompt
+  for hours while the bar reads busy (measured: `phase=running`, `lastEvent=session_start`,
+  `turnStartedAt=0` — no turn was ever opened). `discovered` alone is also wrong, and quieter: it
+  maps to `idle` (`session-contract.js:298`, and `status-bar.js:78` gives idle its own `{I}`
+  bucket) but is **not** in `SESSION_END_RESET_EVENTS` (`session-state.js:52-58`), and an explicit
+  `endedAt: null` in the updates is ignored — so a session that had fired `SessionEnd` kept its end
+  marker and `if (session.endedAt …) return 'hidden'` swallowed the row: idle in the store, nothing
+  in the bar. `session_start` clears the marker (that is what the reset list is for), `discovered`
+  then lands the phase. Verified end to end: `idle`, `endedAt=null`, `isVisibleInPicker='pane'`,
+  `{I}` increments.
+- **The row carries the real CLI pid.** qwen is not in scout's `AGENTS`, so scout's own resolver
+  cannot find its process: `baseUpdates` handed back a transient wrapper pid (2950455) while the
+  live CLI was 2940183, and the liveness check then marked the row `stale` (`staleReason: "pid …
+exited while pane %2 remained"`), which is hidden whatever the phase says. `process.ppid` is no
+  better — hooks run under a shell, so the parent is that wrapper. `qwen-hook.js` walks the
+  ancestors for the same argv signature assistant-resurrect uses (`@qwen-code/qwen-code/`), ~3 ms,
+  and stamps `pidSource: 'argv-chain'`. `baseUpdates` is deliberately unused for both reasons,
+  including its ~103 ms per call: the hook is ~49 ms without it and runs on every tool call.
 - **Waits must be resolved explicitly.** scout's reducer leaves a wait state _only_ on its
   matching resolver (`session-state.js:285`) and maps a resolver to `running`, so
   `turn_complete` arriving during a wait is discarded. The hook therefore sends
@@ -180,6 +201,15 @@ file polling for dsh-tui, footer parsing for openclaw:
   (`session-contract.js:287`) and qwen's usual notification is the idle ping that arrives _after_
   `Stop`, which rewrote a finished turn back to busy with nothing left to clear it. Approvals and
   questions already arrive as `PermissionRequest` and as `ask_user_question`'s `PreToolUse`.
+- **The bridge carries `lastUserPrompt` itself.** scout hides any hook-shaped row without a user
+  prompt (`session-contract.js:393`), and `stateSource: "qwen-hooks"` _is_ hook-shaped by that
+  test — the suffix — so a qwen row that never sets the field stays out of the picker and the
+  status bar however fresh its writes are. Only scout's own transcript reader fills it
+  (`pane-classifier.js:410`) and that reader is per-agent: it does not know qwen. Measured
+  consequence: every qwen session started after the claude manager was uninstalled read
+  `hidden`, while an old row stayed visible on fields that writer had left behind. Poll rows are
+  exempt because `assistant-scout-poll` does not match the suffix — which is why `poll.js` can
+  omit the field for openclaw and still show the pane.
 - No registry entry is needed: `agentConfig()` synthesizes a config for any unknown id
   (label = the id, color `37`), so the picker and the `W|B|D` widget render qwen as-is.
   The one field the views require is `tmuxPane` (`picker/render.js`: a session without it is
@@ -316,7 +346,7 @@ its hook config from process start, so the stale row only clears when that sessi
 
 ### tmux-scout status bar
 
-`tmux-scout` shows a `W|B|D` counter in `status-right` summarizing all
+`tmux-scout` shows a `W|B|D|I` counter in `status-right` summarizing all
 tracked AI agent sessions. The letters are session counts, not raw statuses:
 
 | Letter | Meaning                                             | Color                   |
@@ -324,6 +354,12 @@ tracked AI agent sessions. The letters are session counts, not raw statuses:
 | `W`    | waiting for your input (approval / question / plan) | `@thm_red` `#fb617e`    |
 | `B`    | busy — agent is running a prompt or tool            | `@thm_orange` `#f89860` |
 | `D`    | done — latest turn completed                        | `@thm_green` `#9ed06c`  |
+| `I`    | idle — CLI is up, at its prompt, nothing running    | `@thm_blue` `#7aa5ff`   |
+
+`I` is a real bucket (`status-bar.js:78`), not an invention of this config — without it a
+session that is merely open contributes nothing, making "started and idle" indistinguishable
+from "not there". Other tokens the plugin supports: `{A}` approval, `{Q}` question, `{P}` plan,
+`{T}` total, `{J}` classifier warning.
 
 Separators use `@thm_muted` `#7e8294`. Colors are defined via `set -gF` with
 `#{@thm_*}` references, so they track the theme palette automatically.
@@ -472,6 +508,13 @@ Configuration you actually want back — `--model`, `--approval-mode`, `-y`,
   a CR or `^C` from reaching the line editor;
 - if the recorded pane is gone, the entry falls back to the _single_ shell pane in
   the same directory, and refuses when two panes qualify;
+- the pane is **moved into the recorded directory** before the command is typed.
+  tmux-resurrect's reuse branch (its `restore.sh:185`, taken unless the server holds exactly
+  **one** pane when continuum's delayed restore lands) never applies the saved `-c`, so a
+  resumed assistant would otherwise open wherever the pane happened to start — and the next
+  save would record that directory as the pane's own. Skipped when the pane is already there,
+  when the recorded directory no longer exists (creating it would invent a project), and when
+  it contains a control character;
 - state roots (`QWEN_HOME`, `XDG_DATA_HOME`) are read from the pane process environment
   (`ps -p … -o environ=`, then BSD `ps eww`), not the hook's own, because a tmux hook
   inherits the server environment and an override exported from a profile would be
@@ -533,6 +576,16 @@ There is no test suite: run `prefix + Ctrl-s` (or wait for a continuum save) and
 session id resolved, the source of that id (`pid=`, `argv`, `cwd`, `bare`, `gateway`) and
 the exact command that will be typed, then `restore.sh` appends what it did under a
 `--- restore ---` marker. A pane that came back as a plain shell is explained there.
+
+The directory lines in that section are the action records of the `cd` guard described in
+Guards: `cd <dir> (pane was in <where>)` when it moved the pane, `recorded dir is gone — …` when
+the recorded directory no longer exists and nothing was typed. They matter because
+tmux-resurrect can leave a pane in the wrong place for two separate reasons — it asked for a
+directory that could not be used (tmux never errors: a deleted path yields `$HOME`, an empty one
+the server cwd), or it **reused** a pane that already exists and never applied a directory at all
+(its `restore.sh:185`, taken unless the server holds exactly one pane when continuum's delayed
+restore lands). The second case is the one that persists: the surviving directory is recorded as
+the pane's own by the next save, so one bad boot keeps producing wrong restores for days.
 
 When exercising this by hand, never run a bare `tmux kill-server` (or any other
 destructive tmux command) while the work targets a private server: the assistant
@@ -602,15 +655,22 @@ guarded against duplicates; to add it by hand, put it in the same file:
 - `command -v tmux` — skip silently when tmux isn't installed.
 - `new-session -d` — claims `main` **without** attaching, so its exit code is the
   answer to "did I just create it?" and a lost race can't kill the terminal.
-- `tmux ... && exit` — detaching closes the terminal; a tmux that fails to start
-  leaves you the shell you were already in, with its error still on screen.
+- `tmux has-session … && exec tmux …` — the attach **replaces** the login shell, so the
+  terminal's own process is the tmux client: detach, `tmux kill-server`, or closing the
+  last pane all end it, and the terminal applies its child-exited policy (usually closing
+  the tab). A plain `tmux … && exit` does not: the client returns **1** when its server dies
+  (measured), so every `kill-server` would leave the pre-tmux login shell at a prompt — which
+  then has to be exited by hand and can run the block again, starting a second server and a
+  second restore. The `has-session` probe keeps the failure mode the other way round: when
+  tmux cannot be reached at all, `exec` never happens and you keep the shell you were in,
+  with its error on screen.
 
 **Shared session (recommended, what the installer writes)**:
 
 ```bash
 if [[ -z "${TMUX:-}" ]] && [[ $- == *i* ]] && command -v tmux >/dev/null; then
     tmux new-session -d -s main 2>/dev/null || tmux new-window -t main 2>/dev/null
-    tmux new-session -A -s main && exit
+    tmux has-session -t main 2>/dev/null && exec tmux new-session -A -s main
 fi
 ```
 
