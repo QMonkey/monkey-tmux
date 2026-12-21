@@ -28,6 +28,7 @@
 'use strict'
 
 const path = require('path')
+const { execFileSync } = require('child_process')
 
 const SCOUT_DIR = process.env.SCOUT_DIR || process.argv[2] || ''
 if (!SCOUT_DIR) process.exit(0)
@@ -64,6 +65,33 @@ function toolDetails(data) {
   const name = text(data.tool_name, 40) || 'tool'
   const input = data.tool_input || {}
   return text(`${name} ${input.command || input.file_path || input.path || input.pattern || ''}`, 70) || name
+}
+
+// This hook's owning CLI process, or null.
+//
+// scout cannot resolve it for us: its pid finder looks for a *registered* agent, and `qwen` is not
+// in AGENTS — measured, `baseUpdates` returned a transient wrapper pid (2950455) while the live CLI
+// was 2940183, and scout's liveness check then marked the row stale ("pid … exited while pane …
+// remained"). A plain process.ppid is no better: qwen runs the hook through a shell, so the parent
+// is that wrapper. Walk the ancestors for the same argv signature this repo's detection uses
+// (assistant-resurrect: `@qwen-code/qwen-code/`), bounded so a weird tree cannot hang a hook.
+function agentPid() {
+  let pid = process.pid
+  for (let hop = 0; hop < 8 && pid > 1; hop++) {
+    let out
+    try {
+      out = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], { encoding: 'utf8' }).trim()
+    } catch (err) {
+      return null
+    }
+    if (!out) return null
+    const args = out.replace(/^\s*\d+\s+/, '')
+    if (args.includes('@qwen-code/qwen-code/')) return pid
+    const ppid = Number(out.match(/^\s*(\d+)/)?.[1])
+    if (!ppid || ppid === pid) return null
+    pid = ppid
+  }
+  return null
 }
 
 function lifecycleEvent(type, data, details, attention) {
@@ -150,13 +178,34 @@ async function main() {
   let title = undefined
   let endedAt = undefined
   let userPrompt = undefined
+  let followUp = null
 
   switch (event) {
     case 'SessionStart':
       // compact/clear restarts are jump-target metadata, not a new session; writing
       // session_start there would clear a pending approval that is still genuinely open.
       if (data.source === 'compact' || data.source === 'clear') return
+      // Two events, in this order, for one start.
+      //
+      // session_start alone is wrong: the contract maps it to `running`
+      // (session-contract.js:275; upstream hooks/claude.js likewise sends status 'working'), a
+      // claim that a turn is in flight. A session this repo's restore hook resumes then sits at
+      // its prompt for hours and reads busy the whole time (measured: phase=running,
+      // lastEvent=session_start, turnStartedAt=0 — no turn was ever opened).
+      //
+      // discovered alone is also wrong, and subtler: `discovered` maps to IDLE
+      // (session-contract.js:298), which is the right phase and has its own {I} bucket
+      // (status-bar.js:78), but DISCOVERED is not in SESSION_END_RESET_EVENTS
+      // (session-state.js:52-58) and an explicit `endedAt: null` in the updates is ignored — so a
+      // session that had fired SessionEnd keeps its end marker, and the visibility rule
+      // `if (session.endedAt || CRASHED || STALE) return 'hidden'` hides the row: idle existed in
+      // the store yet the bar never showed it.
+      //
+      // session_start resets the end marker (that is what the reset list is for), discovered then
+      // lands the phase on idle. Verified end to end: idle, endedAt cleared, isVisibleInPicker
+      // 'pane'. PROMPT_SUBMIT also resets, but it would open a turn that never happened.
       type = AGENT_EVENTS.SESSION_START
+      followUp = AGENT_EVENTS.DISCOVERED
       break
     case 'UserPromptSubmit': {
       type = AGENT_EVENTS.PROMPT_SUBMIT
@@ -229,6 +278,13 @@ async function main() {
       return
   }
 
+  // Assembled by hand instead of with scout's `baseUpdates`, for two measured reasons. Cost: it
+  // resolves terminal context through tmux/ps, ~103 ms per call, and this runs on every tool call
+  // (the hook is ~40 ms without it, ~155 ms with it). Correctness: its pid finder looks for a
+  // process scout *knows*, and qwen is not in AGENTS, so it returned a transient wrapper pid
+  // (2950455) while the live CLI was 2940183 — and scout's liveness check then marked the row
+  // stale, hiding it whatever the phase said. agentPid() below does it correctly for ~3 ms.
+  const cliPid = agentPid()
   const updates = {
     agentType: AGENT_TYPE,
     stateSource: `${AGENT_TYPE}-hooks`,
@@ -238,6 +294,14 @@ async function main() {
     lastHookAt: Date.now(),
     lastHookEventName: event,
     lifecycleEvent: lifecycleEvent(type, data, details, attention)
+  }
+  // Free from the payload and worth carrying: scout's transcript readers key off them.
+  if (data.transcript_path) updates.transcriptPath = data.transcript_path
+  const callId = data.tool_use_id || data.tool_call_id || data.request_id
+  if (callId) updates.toolUseId = String(callId).slice(0, 60)
+  if (cliPid) {
+    updates.pid = cliPid
+    updates.pidSource = 'argv-chain'
   }
   if (activeTool) updates.activeTool = activeTool
   if (endedAt) updates.endedAt = endedAt
@@ -255,6 +319,19 @@ async function main() {
     sid,
     updates
   )
+
+  // The second half of a session start (see the SessionStart case): session_start cleared the
+  // end marker, this puts the phase where a CLI at its prompt belongs.
+  if (followUp) {
+    updateSessionDirect(
+      HOOK_CFG,
+      paths,
+      sid,
+      Object.assign({}, updates, {
+        lifecycleEvent: lifecycleEvent(followUp, data, null, null)
+      })
+    )
+  }
 }
 
 // A hook must never break the agent it instruments.
