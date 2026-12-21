@@ -41,6 +41,7 @@ P_ID=()
 P_PID=()
 P_PATH=()
 P_CMD=()
+P_KCWD=()
 USED_PANES=()
 
 # ar_opt plus a numeric guard: `sleep abc` would abort the hook with an error printed
@@ -115,6 +116,40 @@ read_entry() {
 	MODE=${ef[5]:-}
 }
 
+# Array index of a pane id, so an entry's pane can be read back out of the P_* arrays.
+# Always succeeds: -1 means the id is not one of them.
+pane_index_of() {
+	local want="$1" n
+	for ((n = 0; n < ${#P_ID[@]}; n++)); do
+		[ "${P_ID[n]}" = "$want" ] && {
+			printf '%s\n' "$n"
+			return 0
+		}
+	done
+	printf '%s\n' "-1"
+}
+
+# Where each pane shell actually is, in P_KCWD, from one lsof call for the whole server.
+#
+# `P_PATH` is tmux's `pane_current_path`, which answers with the *foreground* process's
+# directory — measured: a shell in /etc running a child started in /usr reports /usr. The cd
+# below is executed by the pane shell, so the comparison has to use the shell's own cwd.
+# A pane lsof cannot see keeps an empty entry, and the tmux value is used instead.
+read_kernel_cwds() {
+	local pids n m
+	local -a kc=()
+	[ "${#P_PID[@]}" -gt 0 ] || return 0
+	pids=$(printf '%s\n' "${P_PID[@]}" | paste -sd, -)
+	[ -n "$pids" ] || return 0
+	mapfile -t kc < <(ar_kernel_cwd "$pids" | tr '\t' '\n')
+	for ((n = 0; n < ${#P_PID[@]}; n++)); do
+		P_KCWD[n]=""
+		for ((m = 0; m + 1 < ${#kc[@]}; m += 2)); do
+			[ "${kc[m]}" = "${P_PID[n]}" ] && P_KCWD[n]="${kc[m + 1]}"
+		done
+	done
+}
+
 main() {
 	local dry_run=0
 	[ "${1:-}" = "--dry-run" ] && dry_run=1
@@ -144,7 +179,7 @@ main() {
 
 	# Shells take a moment to come back (rc files, prompt hooks), so pane state is read
 	# *after* this pause and every decision above and below works from that snapshot.
-	local launch_delay stagger sent=0 skipped=0 i=0 pane status key dup j
+	local launch_delay stagger sent=0 skipped=0 i=0 pane status key dup j pane_cwd pi cd_cmd
 	local -a CLAIMED=() CLAIMED_PANE=()
 	launch_delay=$(ar_delay @ar-launch-delay 1.5)
 	# Space out consecutive launches: several panes starting in the same instant
@@ -153,6 +188,7 @@ main() {
 	[ "$dry_run" = 1 ] || sleep "$launch_delay"
 
 	read_panes
+	read_kernel_cwds
 	SNAPSHOT=$(ar_snapshot)
 
 	ar_log "restore: $count entry(ies)"
@@ -215,6 +251,36 @@ main() {
 			continue
 			;;
 		esac
+
+		# Resurrect's reuse branch (its restore.sh:185, taken unless the server holds exactly
+		# one pane when continuum's delayed restore lands) never applies the saved
+		# directory, so a pane can come back in the wrong project — and the next save records
+		# that directory as the pane's own, which is how one bad boot keeps producing wrong
+		# restores for days. Type the cd first: --resume belongs in the directory the
+		# conversation was recorded in, not in whatever directory happened to open the pane.
+		pi=$(pane_index_of "$pane")
+		pane_cwd=""
+		[ "$pi" -ge 0 ] && pane_cwd="${P_KCWD[pi]:-${P_PATH[pi]:-}}"
+		if [ -n "$CWD" ] && [ "$pane_cwd" != "$CWD" ]; then
+			if [ ! -d "$CWD" ]; then
+				# Nothing to cd to: creating the directory would invent a project.
+				ar_log "$TARGET $TOOL: recorded dir is gone — $CWD, pane sits in ${pane_cwd:-undetermined}"
+			elif ar_has_control "$CWD"; then
+				ar_log "$TARGET $TOOL: recorded dir has control characters — no cd"
+			else
+				# Single-quoted with any embedded quote closed around it: the text is typed
+				# into whichever shell the pane runs, and this is the one form they all read
+				# identically.
+				cd_cmd="cd '$(printf '%s' "$CWD" | sed "s/'/'\\\\''/g")'"
+				if [ "$dry_run" = 1 ]; then
+					printf '%s -> %s : %s\n' "$TARGET" "$pane" "$cd_cmd"
+				elif ! tmux send-keys -t "$pane" "$cd_cmd" Enter; then
+					ar_log "$TARGET $TOOL: cd failed — resuming in ${pane_cwd:-undetermined}"
+				else
+					ar_log "$TARGET $TOOL: cd $CWD (pane was in ${pane_cwd:-undetermined})"
+				fi
+			fi
+		fi
 
 		if [ "$dry_run" = 1 ]; then
 			printf '%s -> %s : %s\n' "$TARGET" "$pane" "$CMD"
