@@ -245,12 +245,20 @@ install_tpm_and_plugins() {
 # "did I just create it?": 0 → use the window it ships with; 1 → it already
 # exists (another terminal, or continuum's restore winning the cold-start race)
 # → open a window of our own. `-A` is then the only attach step, so no branch can
-# die on `duplicate session`, and `&& exit` keeps "detach closes the terminal"
-# while a tmux that fails to start leaves the login shell and its error behind.
+# die on `duplicate session`.
+#
+# The attach is `exec`, not `… && exit`: a tmux client exits **1** when its server
+# dies (measured: `kill-server` → client rc=1), so `&& exit` leaves a login shell at
+# a prompt after every kill-server — the "pre-tmux" shell that has to be exited by
+# hand and that can run this block again, starting a second server and a second
+# restore. exec makes the terminal's process *be* the client, so detach, lost server
+# and last-pane-closed all end it and the terminal applies its own child-exited
+# policy. The `has-session` probe preserves the original safety net: if tmux cannot be
+# reached at all, exec never runs and the login shell survives with its error on screen.
 install_autostart() {
 	local block='if [[ -z "${TMUX:-}" ]] && [[ $- == *i* ]] && command -v tmux >/dev/null; then
 	tmux new-session -d -s main 2>/dev/null || tmux new-window -t main 2>/dev/null
-	tmux new-session -A -s main && exit
+	tmux has-session -t main 2>/dev/null && exec tmux new-session -A -s main
 fi'
 	append_env_block "monkey-tmux auto-start" "$block" "tail"
 	ok "tmux auto-start added to shell profiles."
