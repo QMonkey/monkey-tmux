@@ -149,6 +149,7 @@ async function main() {
   let activeTool = null
   let title = undefined
   let endedAt = undefined
+  let userPrompt = undefined
 
   switch (event) {
     case 'SessionStart':
@@ -160,7 +161,10 @@ async function main() {
     case 'UserPromptSubmit': {
       type = AGENT_EVENTS.PROMPT_SUBMIT
       const prompt = text(data.prompt, 400)
-      if (prompt) title = prompt.split('\n')[0].slice(0, 100)
+      if (prompt) {
+        title = prompt.split('\n')[0].slice(0, 100)
+        userPrompt = prompt.slice(0, 200)
+      }
       break
     }
     case 'PreToolUse': {
@@ -237,6 +241,13 @@ async function main() {
   }
   if (activeTool) updates.activeTool = activeTool
   if (endedAt) updates.endedAt = endedAt
+  // Required, not cosmetic: scout hides any hook-shaped row that has no user prompt
+  // (session-contract.js:393), and a row whose stateSource ends in `-hooks` is hook-shaped by
+  // definition — so without this every qwen session stays invisible in the picker and the
+  // status bar. Only scout's transcript reader used to supply it (pane-classifier.js:410), and
+  // that reader is agent-specific: qwen rows never get one, so the bridge has to carry the
+  // prompt itself, from the event qwen already hands us.
+  if (userPrompt) updates.lastUserPrompt = userPrompt
 
   updateSessionDirect(
     HOOK_CFG,
