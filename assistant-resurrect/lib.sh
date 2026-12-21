@@ -199,6 +199,27 @@ ar_open_paths() {
 	lsof -p "$list" -Fn 2>/dev/null | sed -n 's/^n//p'
 }
 
+# Kernel cwd per pid, as "pid<TAB>path" lines, one lsof call for the whole list.
+#
+# This is what a pane's shell would `pwd`, which tmux does not always report:
+# `pane_current_path` is a reading, and it answers with the pane's *foreground* process
+# directory — measured: a shell in /etc running a child started in /usr reports /usr — and
+# falls back to the pane's start directory when it cannot resolve one at all. restore.sh needs
+# the shell's own directory, because that is where the cd it types will run.
+#
+# `-a -d cwd` limits records to the cwd descriptor, and with `-Fn` lsof emits no `f` field
+# at all, so each `p<pid>` is followed by exactly one `n<path>`. Same dependency and the
+# same macOS-portable route as ar_open_paths.
+ar_kernel_cwd() {
+	local pids="$1" list
+	# shellcheck disable=SC2086  # numeric pids, split on purpose
+	list=$(echo $pids | tr ' ' ',')
+	[ -n "$list" ] || return 1
+	command -v lsof >/dev/null 2>&1 || return 1
+	lsof -a -d cwd -p "$list" -Fn 2>/dev/null |
+		awk '/^p/{pid=substr($0,2); next} /^n/{if (pid != "") {printf "%s\t%s\n", pid, substr($0,2); pid = ""}}'
+}
+
 # When a process started, as an epoch.
 #
 # Only used to pair an OpenCode pid with the `run=` id it wrote into its own log, and
